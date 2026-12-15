@@ -207,68 +207,11 @@ export function enableScreenScaler(params: ParamsOfEnableScreenScaler): {
     assert(clientWidthGetter !== undefined);
     assert(clientHeightGetter !== undefined);
 
-    const evtZoomFactor = Evt.from(ctx, window, "resize")
+    const getZoomFactor = createZoomFactorTracker();
+    const evtDevicePixelRatio = Evt.from(ctx, window, "resize")
         .toStateful()
-        .pipe([
-            (_data, prev) =>
-                prev.devicePixelRatio === devicePixelRatio
-                    ? [prev]
-                    : [
-                          {
-                              devicePixelRatio,
-                              zoomLevel:
-                                  prev.zoomLevel + (devicePixelRatio > prev.devicePixelRatio ? 1 : -1)
-                          }
-                      ],
-
-            getPersistedZoomLevelState() ?? { devicePixelRatio, zoomLevel: 0 }
-        ])
-        .pipe(onlyIfChanged())
-        .pipe(
-            (data, registerSideEffect) => (registerSideEffect(() => persistZoomLevelState(data)), [data])
-        )
-        .pipe(({ zoomLevel }) => [
-            1 /
-                (() => {
-                    switch (Math.max(-7, Math.min(9, zoomLevel))) {
-                        case -7:
-                            return 0.25;
-                        case -6:
-                            return 0.33;
-                        case -5:
-                            return 0.5;
-                        case -4:
-                            return 0.66;
-                        case -3:
-                            return 0.75;
-                        case -2:
-                            return 0.8;
-                        case -1:
-                            return 0.9;
-                        case 0:
-                            return 1;
-                        case 1:
-                            return 1.1;
-                        case 2:
-                            return 1.25;
-                        case 3:
-                            return 1.5;
-                        case 4:
-                            return 1.75;
-                        case 5:
-                            return 2;
-                        case 6:
-                            return 2.5;
-                        case 7:
-                            return 3;
-                        case 8:
-                            return 4;
-                        case 9:
-                            return 5;
-                    }
-                    assert(false);
-                })()
-        ]);
+        .pipe(() => [window.devicePixelRatio]);
+    const evtZoomFactor = evtDevicePixelRatio.evtChange.pipe(ratio => [getZoomFactor(ratio)]);
 
     const { evtActualWindowInnerWidth } = (() => {
         const evtActualWindowInnerWidth = Evt.from(ctx, ResizeObserver, window.document.documentElement)
@@ -889,27 +832,53 @@ export function enableScreenScaler(params: ParamsOfEnableScreenScaler): {
     return { disableScreenScaler };
 }
 
-const { getPersistedZoomLevelState, persistZoomLevelState } = (() => {
-    const key = "screen-scaler-zoom-level";
+function createZoomFactorTracker() {
+    // Capture this before patching window. During resize, the document element's
+    // clientWidth can still reflect the previous zoom until ResizeObserver runs.
+    const getNativeInnerWidth = Object.getOwnPropertyDescriptor(window, "innerWidth")?.get;
 
-    type State = { devicePixelRatio: number; zoomLevel: number };
+    // Older versions saved a step count that could drift, so use a separate key.
+    const key = "screen-scaler-zoom-baseline";
+    type Baseline = { devicePixelRatio: number; matchesWindowWidth: boolean };
 
-    function getPersistedZoomLevelState(): State | undefined {
-        const serializedState = localStorage.getItem(key);
+    let baseline: Baseline | undefined;
 
-        if (serializedState === null) {
-            return undefined;
+    try {
+        const stored = JSON.parse(localStorage.getItem(key) ?? "null");
+
+        if (
+            Number.isFinite(stored?.devicePixelRatio) &&
+            stored.devicePixelRatio > 0 &&
+            typeof stored.matchesWindowWidth === "boolean"
+        ) {
+            baseline = stored;
+        }
+    } catch {
+        // Storage may be disabled or contain invalid data.
+    }
+
+    return (devicePixelRatio: number): number => {
+        // The first visit might already be zoomed. In a full-width browser viewport,
+        // returning to 100% makes the native viewport and window widths match.
+        // Use this hint only until we have a baseline, never to measure zoom steps.
+        if (!baseline?.matchesWindowWidth) {
+            const matchesWindowWidth =
+                window.top === window &&
+                window.outerWidth > 0 &&
+                getNativeInnerWidth?.call(window) === window.outerWidth;
+
+            if (baseline === undefined || matchesWindowWidth) {
+                baseline = { devicePixelRatio, matchesWindowWidth };
+
+                try {
+                    localStorage.setItem(key, JSON.stringify(baseline));
+                } catch {
+                    // Keep the baseline in memory if storage is unavailable.
+                }
+            }
         }
 
-        return JSON.parse(serializedState);
-    }
-
-    function persistZoomLevelState(state: State): void {
-        localStorage.setItem(key, JSON.stringify(state));
-    }
-
-    return {
-        getPersistedZoomLevelState,
-        persistZoomLevelState
+        // A reset can skip any number of zoom levels in a single resize.
+        return baseline.devicePixelRatio / devicePixelRatio;
     };
-})();
+}
